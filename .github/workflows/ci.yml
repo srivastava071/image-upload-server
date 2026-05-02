@@ -1,0 +1,98 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  lint-and-test:
+    name: Lint, Build & Test
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+
+    steps:
+      # ── 1. Checkout code ──────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Set up Node.js ─────────────────────────────────────────────
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      # ── 3. Install dependencies ───────────────────────────────────────
+      - name: Install dependencies
+        run: npm ci
+
+      # ── 4. Lint ───────────────────────────────────────────────────────
+      - name: Run ESLint
+        run: npm run lint
+        continue-on-error: false
+
+      # ── 5. Run tests ──────────────────────────────────────────────────
+      - name: Run tests
+        run: npm test
+        env:
+          # Dummy values so server initialises without real AWS creds
+          AWS_ACCESS_KEY_ID: test-key-id
+          AWS_SECRET_ACCESS_KEY: test-secret-key
+          AWS_REGION: us-east-1
+          S3_BUCKET_NAME: test-bucket
+          NODE_ENV: test
+
+      # ── 6. Verify server starts (smoke test) ──────────────────────────
+      - name: Smoke-test server startup
+        run: |
+          PORT=3001 INSTANCE_ID=ci-instance-1 \
+          AWS_ACCESS_KEY_ID=test \
+          AWS_SECRET_ACCESS_KEY=test \
+          AWS_REGION=us-east-1 \
+          S3_BUCKET_NAME=test-bucket \
+          node src/server.js &
+          SERVER_PID=$!
+          sleep 3
+          curl --fail http://localhost:3001/health || (kill $SERVER_PID && exit 1)
+          kill $SERVER_PID
+          echo "✅ Server started and health check passed"
+
+  docker-build:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        run: |
+          docker build -t image-upload-server:ci .
+          echo "✅ Docker image built successfully"
+
+      - name: Verify Docker image runs
+        run: |
+          docker run -d \
+            --name test-container \
+            -p 3001:3001 \
+            -e PORT=3001 \
+            -e INSTANCE_ID=docker-test \
+            -e AWS_ACCESS_KEY_ID=test \
+            -e AWS_SECRET_ACCESS_KEY=test \
+            -e AWS_REGION=us-east-1 \
+            -e S3_BUCKET_NAME=test-bucket \
+            image-upload-server:ci
+
+          sleep 5
+          curl --fail http://localhost:3001/health
+          docker stop test-container
+          echo "✅ Docker container health check passed"
